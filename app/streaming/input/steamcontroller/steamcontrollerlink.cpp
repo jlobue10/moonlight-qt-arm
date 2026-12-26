@@ -257,6 +257,11 @@ void SteamControllerLink::writeSucceededLocked()
 bool SteamControllerLink::steamHaptic(const uint8_t* report, int length, uint64_t nowMs, int expectedGeneration)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
+    return hapticLocked(report, length, nowMs, expectedGeneration, m_RumbleHoldMs);
+}
+
+bool SteamControllerLink::hapticLocked(const uint8_t* report, int length, uint64_t nowMs, int expectedGeneration, int rumbleLifeMs)
+{
     if (m_Stopped || !m_Connected || (expectedGeneration != 0 && expectedGeneration != m_Generation) ||
             report == nullptr || length <= 0 || length != outputReportSize(report[0])) {
         return false;
@@ -273,7 +278,7 @@ bool SteamControllerLink::steamHaptic(const uint8_t* report, int length, uint64_
     if (id == OUT_RUMBLE) {
         m_HasRepeatingRumble = stopKey(copy) < 0;
         m_RepeatingRumble = copy;
-        m_RumbleDeadlineMs = m_RumbleHoldMs == 0 ? NEVER : nowMs + m_RumbleHoldMs;
+        m_RumbleDeadlineMs = rumbleLifeMs == 0 ? NEVER : nowMs + rumbleLifeMs;
         m_RumbleTickDueMs = nowMs + RUMBLE_TICK_MS;
         m_SummaryRumble++;
     }
@@ -314,7 +319,13 @@ bool SteamControllerLink::rumble(uint16_t lowFreqMotor, uint16_t highFreqMotor, 
 {
     uint8_t report[10] = {OUT_RUMBLE, 0, 0, 0, (uint8_t)lowFreqMotor, (uint8_t)(lowFreqMotor >> 8),
                           0, (uint8_t)highFreqMotor, (uint8_t)(highFreqMotor >> 8), 0};
-    return steamHaptic(report, sizeof(report), nowMs, expectedGeneration);
+    // Hosts send an ordinary rumble when its value changes, and a zero to stop it. Under the
+    // rumble hold a long rumble was cut off after half a second by default; the hold now covers
+    // only the 0x80 reports a host relays from Steam. This one lasts until the host's zero and,
+    // like an SDL pad's, HOST_RUMBLE_MAX_MS at most when the host falls silent. (As
+    // Rubylight/Nightjar does for this controller.)
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return hapticLocked(report, sizeof(report), nowMs, expectedGeneration, HOST_RUMBLE_MAX_MS);
 }
 
 bool SteamControllerLink::setMotionRate(uint8_t motionType, uint16_t reportRateHz, int expectedGeneration)
@@ -591,7 +602,8 @@ uint64_t SteamControllerLink::service(uint64_t nowMs)
     }
     next = std::min(next, m_KeepAliveDueMs);
 
-    // Rumble hold: a non-stop 0x80 is re-sent every 40 ms until the deadline, then the motors stop.
+    // A non-stop 0x80 is re-sent every 40 ms until its deadline (the rumble hold for Steam's own
+    // report, HOST_RUMBLE_MAX_MS for an ordinary host rumble), then the motors stop.
     if (m_HasRepeatingRumble && nowMs >= m_RumbleTickDueMs) {
         if (nowMs >= m_RumbleDeadlineMs) {
             m_HasRepeatingRumble = false;
@@ -806,11 +818,13 @@ void SteamControllerManager::rescan(uint64_t nowMs)
             // one on usage page 0xFF00 (the real unit has three; the vendor one is the third). Where
             // the usage is missing or describes the interface's first collection (Linux hidraw), the
             // path that answers a feature report 1 read is the one. A Bluetooth LE controller
-            // (HID-over-GATT) enumerates the same way: per collection on Windows/macOS, one hidraw
-            // node (uhid) on Linux.
+            // (HID-over-GATT) enumerates per collection on Windows, as one hidraw node (uhid) on
+            // Linux, and on macOS as one HID device whose listed usage page is often 0x0001
+            // (Generic Desktop) rather than 0xFF00.
             std::unique_ptr<SteamHidDevice> device = m_Transport.open(info);
             if (!device) {
-                logf(LogWarn, "Steam Controller: cannot open %s (product 0x%04x, interface %d); check the hidraw permissions (udev rule) on Linux",
+                logf(LogWarn, "Steam Controller: cannot open %s (product 0x%04x, interface %d); check the hidraw permissions (udev rule) on Linux, "
+                              "or System Settings > Privacy & Security > Input Monitoring on macOS",
                      info.path.c_str(), info.productId, info.interfaceNumber);
                 // Open can fail temporarily while another application releases
                 // the device or permissions settle. Retry at the next bounded
@@ -823,11 +837,11 @@ void SteamControllerManager::rescan(uint64_t nowMs)
                 memset(probe, 0, sizeof(probe));
                 probe[0] = FEATURE_REPORT_ID;
                 if (device->getFeatureReport(probe, sizeof(probe)) < 1) {
-                    // Policy, not platform: one hidraw node per Bluetooth LE controller (Linux uhid)
-                    // with no vendor collection entry to go by and the probe unanswered (a GET_REPORT
-                    // the Bluetooth stack did not carry) is still the controller when the config says
-                    // so; the link's own settings write then says whether feature reports work on
-                    // this stack. Per-collection enumeration (Windows, macOS) leaves it off.
+                    // Policy, not platform: one HID node per Bluetooth LE controller (Linux uhid,
+                    // macOS) with no vendor collection entry to go by and the probe unanswered (a
+                    // GET_REPORT the Bluetooth stack did not carry) is still the controller when the
+                    // config says so; the link's own settings write then says whether feature reports
+                    // work on this stack. Per-collection enumeration (Windows) leaves it off.
                     const bool keep = m_Config.keepUnansweredBleNodes &&
                                       SteamControllerLink::transportOf(info.productId) == SteamControllerLink::TransportBle &&
                                       info.interfaceNumber <= 0;
@@ -837,7 +851,7 @@ void SteamControllerManager::rescan(uint64_t nowMs)
                         m_RejectedPaths.push_back(info.path);
                         continue;
                     }
-                    logf(LogWarn, "Steam Controller: %s (product 0x%04x, usage page 0x%04x) did not answer a feature report 1 read; kept as the Bluetooth LE controller's only hidraw node",
+                    logf(LogWarn, "Steam Controller: %s (product 0x%04x, usage page 0x%04x) did not answer a feature report 1 read; kept as the Bluetooth LE controller's only HID node",
                          info.path.c_str(), info.productId, info.usagePage);
                     how = "Bluetooth LE node, feature report 1 read unanswered";
                 }

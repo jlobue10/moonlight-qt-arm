@@ -36,9 +36,9 @@ stream end the driver stops the motors and both pad engines and switches lizard 
 
 ## Before the first stream
 
-**A client PC running Steam owns the controller first.** Steam opens the same vendor HID
-collection and would compete for its reports and settings. Close Steam on the client, or make
-sure Steam Input is not managing the controller, before streaming with this driver.
+**Steam on the client PC drives the controller too.** See "Steam on the client PC" below: under
+Gamescope and when Moonlight is launched from Steam this driver steps aside; next to a Steam that
+merely runs in the background it works, and closing Steam avoids double input.
 
 **Linux (hidraw permissions).** The driver opens `/dev/hidrawN`. On most distributions that
 needs a udev rule; the Flatpak has `--device=all` but still relies on the host's permissions.
@@ -60,8 +60,71 @@ and replug (or re-pair) the device. If `steam-devices` / `game-devices-udev` or 
 node. A log line `Steam Controller: cannot open /dev/hidrawN ... check the hidraw permissions
 (udev rule)` means the rule is missing.
 
-**Windows and macOS** need nothing: the vendor collection has no kernel service and is opened
-through SDL's hidapi, over USB and over Bluetooth LE alike.
+**Windows** needs nothing: the vendor collection has no kernel service and is opened through
+SDL's hidapi, over USB and over Bluetooth LE alike.
+
+**macOS (Input Monitoring).** The controller also acts as a keyboard and mouse (lizard mode), and
+macOS lets an application open such a device only with the user's Input Monitoring permission.
+Without it the open fails and the controller never appears in the stream. Allow Moonlight under
+System Settings > Privacy & Security > Input Monitoring, then quit and reopen Moonlight. The first
+time an open is refused during a stream Moonlight says so in the log and asks macOS to show its
+permission prompt (once per run; macOS itself prompts only once per application, after that the
+switch in System Settings is the only way):
+
+```
+Steam Controller: cannot open <path> (product 0x1303, interface -1); check the hidraw permissions (udev rule) on Linux, or System Settings > Privacy & Security > Input Monitoring on macOS
+Steam Controller: macOS did not let Moonlight open <path>: Input Monitoring is not allowed yet for Moonlight. ...
+Steam Controller: asked macOS for Input Monitoring access: not granted (answer the prompt, or allow Moonlight in System Settings)
+```
+
+## Steam on the client PC
+
+Steam Input drives the same controller. What Moonlight does about it is decided once per stream:
+
+| Where Moonlight runs | Direct driver | How the controller reaches the host |
+|---|---|---|
+| Not started by Steam, no Gamescope | on | this driver (everything in "What works") |
+| Under Gamescope (Steam Deck / SteamOS Game Mode; Linux) | off | Steam's virtual gamepad, as an ordinary gamepad with whatever layout Steam Input applies |
+| Launched from Steam (as a non-Steam game, Big Picture) on any OS | off | Steam's virtual gamepad |
+| `MOONLIGHT_SC26_HID=1` in the environment | on, wherever it runs | this driver |
+| `MOONLIGHT_SC26_HID=0` | off | whatever SDL shows |
+
+Steam owns the controller in the two middle rows: a raw HID driver next to it fights it for
+reports and settings and the controller shows up twice. Gamescope is recognised by `gamescope` in
+`XDG_CURRENT_DESKTOP`, a `GAMESCOPE_WAYLAND_DISPLAY`, or a `gamescope-N` `WAYLAND_DISPLAY`; a
+launch from Steam by `SteamAppId`, `SteamGameId` or `ENABLE_STEAM_INPUT` (empty and `0` do not
+count). When the driver stays off the log says why and how to force it:
+
+```
+Steam Controller (2026) direct driver not started: running under Gamescope (Steam Deck / SteamOS Game Mode), where Steam Input owns the controller and it reaches Moonlight as Steam's virtual gamepad; set MOONLIGHT_SC26_HID=1 to start the direct driver anyway
+Steam Controller (2026) direct driver not started: Moonlight was launched from Steam (SteamAppId / SteamGameId / ENABLE_STEAM_INPUT is set), so Steam Input owns the controller and it reaches Moonlight as Steam's virtual gamepad; set MOONLIGHT_SC26_HID=1 to start the direct driver anyway
+```
+
+To use this driver from Steam anyway, turn Steam Input off for the Moonlight shortcut in Steam
+(Properties, Controller) and put `MOONLIGHT_SC26_HID=1 %command%` in its launch options. The
+preference stays the master switch: with it off, the variable does nothing. The trackpads, gyro,
+grips, Steam haptics and firmware attributes only exist with this driver; through Steam's
+virtual gamepad the host gets what Steam Input makes of the controller.
+
+**Steam's virtual gamepad is not counted twice.** While this driver holds a controller, SDL's
+"Steam Virtual Gamepad" (`28de:11ff` in its GUID; on macOS the Xbox 360 pad with version 0 that
+Steam presents) is the same physical controller again, so it is dropped or not added
+(`Ignoring Steam Virtual Gamepad (GUID ...) while the Steam Controller (2026) driver holds a
+controller`) and comes back when the driver holds none. With the driver off it is left alone:
+it is then the only way the controller reaches Moonlight. This applies to every Steam virtual
+gamepad while a Steam Controller is held, also one that stands for another pad.
+
+**Windows: Steam running in the background.** Started outside Steam, the driver runs next to a
+Steam client that still has the controller open: its Desktop Layout keeps typing and moving the
+mouse on the client, and it may write its own settings and haptics. The log warns once per
+stream (`Steam is running on this PC while the Steam Controller (2026) driver holds the
+controller ...`); close Steam on the client or turn off its Desktop Layout for the controller.
+The warning is in the log only.
+
+SDL's Steam hidapi driver (`SDL_HINT_JOYSTICK_HIDAPI_STEAM`) is switched off for the stream both
+when this driver runs and when Steam Input owns the controller (it would open the physical
+controller as a second pad next to the virtual one), unless
+`SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0` says SDL should not use the virtual gamepad.
 
 ## Preferences (Settings, Gamepad Settings)
 
@@ -71,7 +134,7 @@ through SDL's hidapi, over USB and over Bluetooth LE alike.
 | Gyro and accelerometer | on | `steamcontrollermotion`, `--[no-]steam-controller-motion` |
 | Trackpads as DualShock touchpad halves | on | `steamcontrollersplitpads`, `--[no-]steam-controller-split-pads` |
 | Grip buttons: paddles / DualShock extras / off | paddles | `steamcontrollergrips` (0/1/2), `--steam-controller-grips paddles|ds4|off` |
-| Hold host rumble for 250 ms / 500 ms / 1 s / 2 s / unlimited | 500 ms | `steamcontrollerrumblehold` (ms, 0 = unlimited), `--steam-controller-rumble-hold <ms>` |
+| Hold Steam's rumble reports for 250 ms / 500 ms / 1 s / 2 s / unlimited | 500 ms | `steamcontrollerrumblehold` (ms, 0 = unlimited), `--steam-controller-rumble-hold <ms>` |
 | Stretch the sticks to the rim | off | `steamcontrollerstickstretch`, `--[no-]steam-controller-stick-stretch` |
 | Over Bluetooth LE: pad click boost (off / +6 / +12 / +20 dB) | off | `steamcontrollerhapticboost` (dB), `--steam-controller-haptic-boost <dB>` |
 | Over Bluetooth LE: pad slide pulse length (100 / 150 / 200 / 300 %) | 100 % | `steamcontrollerhapticpulsescale` (percent), `--steam-controller-haptic-pulse-scale <percent>` |
@@ -85,8 +148,13 @@ through SDL's hidapi, over USB and over Bluetooth LE alike.
   Share, R4 to touchpad click, L5 to L3 and R5 to R3. Off drops the four grips.
 - Motion is advertised and the firmware's raw IMU enabled only with the motion preference on; the
   host still decides when it wants reports (`ConnListenerSetMotionEventState`).
-- Rumble hold: a host rumble is refreshed on the controller every 40 ms until the hold expires,
-  then the motors are stopped. Choose unlimited only when the host reliably sends a stop.
+- Rumble: a running rumble is written to the controller again every 40 ms. An ordinary host
+  rumble (what a host that emulates an Xbox or DualShock pad sends) comes when its value
+  changes, with a zero to stop it: it is refreshed until that zero, and for 30 s at most when
+  the host falls silent, as for an SDL gamepad. The rumble hold applies only to the 0x80 rumble
+  reports Steam itself writes to a host's emulated Steam Controller, which the host relays:
+  each is refreshed until the hold expires, then the motors are stopped. Choose unlimited only
+  when the host reliably sends a stop.
 - Stick stretch divides each axis by the largest deflection seen this session (floor 0.75) and
   clamps to the unit circle. It is off because Steam's own calibration expects the native range.
 - The three Bluetooth LE knobs apply only to Bluetooth LE links and are off by default, so the
@@ -128,18 +196,20 @@ Settings > Bluetooth, on Linux `bluetoothctl` (`scan on`, `pair`, `trust`, `conn
 desktop's Bluetooth panel. Once paired, powering the controller on reconnects it and the HID
 device appears; Moonlight's 2 s rescan picks it up during a stream, and a controller that goes to
 sleep or out of range vanishes as a HID device and is dropped (or after 3 s without a state
-report). Steam must not be running on the client: it opens the same HID device and sends its
-own settings and haptics.
+report). Steam on the client opens the same HID device and sends its own settings and haptics:
+see "Steam on the client PC".
 
-**Windows and macOS** list one HID path per top-level collection of the Bluetooth device, with
-no USB interface number (`interface -1`); the vendor collection is the one on usage page
-`0xff00`, as over USB, and the other collections (keyboard, mouse) are refused by the feature
-report 1 probe. **Linux** exposes one `hidraw` node per Bluetooth controller through `uhid`
-(interface 0 or -1), which needs the udev rule above; SDL's hidapi lists that one node once per
-top-level collection (keyboard and mouse first, the vendor collection on usage page `0xff00`
-last), and the driver takes the vendor entry. If the stack lists no `0xff00` entry and the probe
+**Windows** lists one HID path per top-level collection of the Bluetooth device, with no USB
+interface number (`interface -1`); the vendor collection is the one on usage page `0xff00`, as
+over USB, and the other collections (keyboard, mouse) are refused by the feature report 1 probe.
+**Linux** exposes one `hidraw` node per Bluetooth controller through `uhid` (interface 0 or -1),
+which needs the udev rule above; SDL's hidapi lists that one node once per top-level collection
+(keyboard and mouse first, the vendor collection on usage page `0xff00` last), and the driver
+takes the vendor entry. **macOS** also has one HID device per Bluetooth controller, and often
+lists it on usage page `0x0001` (Generic Desktop) instead of `0xff00`; it needs the Input
+Monitoring permission above. On Linux and macOS, if no `0xff00` entry is listed and the probe
 goes unanswered, the node is still kept as the controller (`kept as the Bluetooth LE
-controller's only hidraw node`) and the link settings line then says whether feature reports
+controller's only HID node`) and the link settings line then says whether feature reports
 work on that stack. A node that is probed and refused is logged (`did not answer a feature
 report 1 read; not the vendor collection`), so a silent scan means nothing was enumerated:
 check `ls -l /dev/hidraw*` and the udev rule, and that the controller is connected in `bluetoothctl`.
@@ -248,8 +318,9 @@ settings to a USB or puck link.
 
 Steam's own `SDL_HINT_JOYSTICK_HIDAPI_STEAM` hidapi driver (SDL 3.4.12's `SDL_hidapi_steam_triton.c`
 claims `1302`, `1303`, `1304` and `1305`) and the generic joystick view of `1302`, `1303` and
-`1304` are disabled while the driver preference is on, so SDL never reports the controller as a
-gamepad of its own during a stream.
+`1304` are disabled while the driver runs, so SDL never reports the controller as a gamepad of
+its own during a stream. Where the driver steps aside for Steam Input ("Steam on the client PC")
+only the hidapi driver is disabled and the generic view is left alone.
 
 ## Tests
 
@@ -259,10 +330,13 @@ Android regression harness, the real unit's 0x83/0xF2/0xAE replies, the connect 
 keep-alive cadence, output queue rules (replace, coalesce, evict, strike, retire), rumble hold,
 hot-plug 0x79/0x46, stale-state disconnect, device loss, the stop sequence, attribute delivery
 per arrival, feedback generations, and the Bluetooth LE transport: enumeration of 0x1303 with
-interface -1/0, 0x45 input, STEAM_SETTINGS in the capabilities and transport BLE in the
+interface -1/0 (and each platform's rule for a node that does not answer the probe), 0x45 input,
+STEAM_SETTINGS in the capabilities and transport BLE in the
 attributes, byte identity of the connect/keep-alive/attribute/stop frames with USB, the settings
 relay (reserved ids, exact frames, 0x8E, the 16-slot settings class under a haptic burst, the
-registry path) and the three haptic knobs' arithmetic and clamps. No hardware or SDL is needed:
+registry path) and the three haptic knobs' arithmetic and clamps, and the Steam coexistence
+rules (Gamescope and Steam launch detection, the `MOONLIGHT_SC26_HID` override, the SDL hint and
+the virtual gamepad filter). No hardware or SDL is needed:
 
 ```sh
 mkdir -p build/tests-steamcontroller && cd build/tests-steamcontroller

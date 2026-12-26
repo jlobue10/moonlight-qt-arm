@@ -6,6 +6,7 @@
 #include "../../app/streaming/input/rumbleroute.h"
 #include "../../app/streaming/input/steamcontroller/steamcontrollerlink.h"
 #include "../../app/streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "../../app/streaming/input/steamcontroller/steamcontrollercoexist.h"
 #include "support/SDL_compat.h"
 
 #include <algorithm>
@@ -324,8 +325,12 @@ static void testAttributes()
 struct CoreSink : SteamControllerSink {
     int states = 0, flags = 0; uint8_t lt = 0, rt = 0; short lsX = 0, lsY = 0, rsX = 0, rsY = 0;
     std::vector<Events::Touch> touch; std::vector<Events::Motion> motion; int battery = -1, percent = -1;
-    void steamState(int f, uint8_t a, uint8_t b, short x, short y, short rx, short ry) override { states++; flags = f; lt = a; rt = b; lsX = x; lsY = y; rsX = rx; rsY = ry; }
-    void steamTouch(uint8_t pad, uint8_t ev, uint32_t ptr, float x, float y, float p) override { touch.push_back({0, pad, ev, ptr, x, y, p}); }
+    std::string order;   // the sequence of calls: S state, D/M/U pad down, move, up
+    void steamState(int f, uint8_t a, uint8_t b, short x, short y, short rx, short ry) override { order += 'S'; states++; flags = f; lt = a; rt = b; lsX = x; lsY = y; rsX = rx; rsY = ry; }
+    void steamTouch(uint8_t pad, uint8_t ev, uint32_t ptr, float x, float y, float p) override {
+        order += ev == LI_TOUCH_EVENT_DOWN ? 'D' : ev == LI_TOUCH_EVENT_MOVE ? 'M' : ev == LI_TOUCH_EVENT_UP ? 'U' : '?';
+        touch.push_back({0, pad, ev, ptr, x, y, p});
+    }
     void steamMotion(uint8_t type, float x, float y, float z) override { motion.push_back({0, type, x, y, z}); }
     void steamBattery(uint8_t s, uint8_t p) override { battery = s; percent = p; }
 };
@@ -383,6 +388,57 @@ static void testCore()
     check(split.touch.size() == 4 && split.touch[3].event == LI_TOUCH_EVENT_UP && split.touch[3].ptr == 1 && split.touch[3].pad == 0, "releaseTouches sends UP for the pad still down");
     scored.releaseTouches();
     check(split.touch.size() == 4, "releaseTouches is idempotent");
+
+    // Order within one report. The host builds a report from every packet it gets, so a changed
+    // state sent ahead of the pad's MOVE or UP gives one report with the new buttons and the old
+    // pad position, and the new position a moment later. MOVE and UP go first; DOWN goes last so
+    // that the state always precedes a first contact.
+    {
+        CoreSink os; SteamControllerCore ocore(dualMotion, &os);   // no motion rate set: no IMU calls
+        std::vector<uint8_t> r = state(0x42);
+        r[5] &= (uint8_t)~0x02;                                    // left pad (bit 25) not touched, right pad is
+        ocore.handleState(r.data(), 54, 1, false, 0);
+        check(os.order == "SD" && os.touch.back().pad == 1, "first report: the controller state, then DOWN for the pad already touched");
+        os.order.clear();
+        r[2] ^= 0x02; put16(r, 24, 8192);                          // B changes and the right pad moves
+        ocore.handleState(r.data(), 54, 1, false, 4);
+        check(os.order == "MS" && os.touch.back().pad == 1 && near(os.touch.back().x, .625f) && (os.flags & B_FLAG),
+              "button change + pad move: MOVE goes out before the state");
+        os.order.clear();
+        put16(r, 10, 8192); put16(r, 24, 4096);                    // the left stick and the right pad move
+        ocore.handleState(r.data(), 54, 1, false, 8);
+        check(os.order == "MS" && os.lsX == 8192, "stick change + pad move: MOVE goes out before the state");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] |= 0x02;                                // B changes and the left pad is touched; the right pad rests
+        ocore.handleState(r.data(), 54, 1, false, 12);
+        check(os.order == "SD" && os.touch.back().pad == 0 && os.touch.back().event == LI_TOUCH_EVENT_DOWN && !(os.flags & B_FLAG),
+              "button change + first touch: the state goes out before DOWN");
+        os.order.clear();
+        r[2] ^= 0x02; r[4] &= (uint8_t)~0x20;                      // B changes and the right pad (bit 21) is lifted
+        ocore.handleState(r.data(), 54, 1, false, 16);
+        check(os.order == "US" && os.touch.back().pad == 1 && os.touch.back().event == LI_TOUCH_EVENT_UP && (os.flags & B_FLAG),
+              "button change + lift: UP goes out before the state");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] &= (uint8_t)~0x02; r[4] |= 0x20;        // B changes, the left pad lifts, the right pad is touched
+        ocore.handleState(r.data(), 54, 1, false, 20);
+        check(os.order == "USD" && os.touch[os.touch.size() - 2].pad == 0 && os.touch[os.touch.size() - 2].event == LI_TOUCH_EVENT_UP
+              && os.touch.back().pad == 1 && os.touch.back().event == LI_TOUCH_EVENT_DOWN,
+              "one pad lifting and the other touching around a button change: UP, state, DOWN");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] |= 0x02; put16(r, 24, 2048);            // B changes, the left pad is touched, the right pad moves
+        ocore.handleState(r.data(), 54, 1, false, 24);
+        check(os.order == "MSD" && os.touch[os.touch.size() - 2].pad == 1 && os.touch.back().pad == 0,
+              "one pad moving and the other touching around a button change: MOVE, state, DOWN");
+        os.order.clear();
+        put16(r, 18, 4096); put16(r, 24, 1024);                    // both pads move, nothing else changes
+        ocore.handleState(r.data(), 54, 1, false, 28);
+        check(os.order == "MM" && os.touch[os.touch.size() - 2].pad == 0 && os.touch.back().pad == 1,
+              "an unchanged state is still skipped and the pads keep their left, right order");
+        os.order.clear();
+        ocore.resetInputState();
+        ocore.handleState(r.data(), 54, 1, false, 32);
+        check(os.order == "SDD", "after a reset the state is resent first, then both pad DOWNs");
+    }
 
     // 0x45 and 0x47 layouts
     CoreSink wl;
@@ -642,18 +698,57 @@ static void testLink()
     st5->writes.clear(); run(m);
     check(st5->wrote(zeroDuration), "a zero-duration motor stop survives effect overload");
 
-    // Rumble hold
+    // Rumble hold (500 ms here): Steam's own 0x80 report, relayed by a host that emulates a Steam
+    // Controller, keeps the short life the hold gives it.
+    const std::vector<uint8_t> steamRumble{0x80, 0, 0, 0, 0xd2, 0x04, 0, 0x2e, 0x16, 0};
+    const std::vector<uint8_t> steamRumbleStop = motorStop();
     st5->writes.clear();
-    s5->rumble(1234, 5678, g_Now); run(m);
-    check(st5->writes.size() == 1 && st5->writes[0] == std::vector<uint8_t>{0x80, 0, 0, 0, 0xd2, 0x04, 0, 0x2e, 0x16, 0}, "host rumble becomes a 0x80 report with the speeds at bytes 4-5 and 7-8");
+    s5->steamHaptic(steamRumble.data(), (int)steamRumble.size(), g_Now); run(m);
+    check(st5->writes.size() == 1 && st5->writes[0] == steamRumble, "Steam's 0x80 rumble report is written as it came");
     g_Now += 40; run(m);
     check(st5->countWrites(0x80) == 2, "rumble refreshes at 40 ms without host reissuance");
     g_Now += 500; run(m);
     check(st5->wrote(motorStop()) && !st5->writes.empty() && st5->writes.back() == motorStop(), "the rumble hold deadline sends the motors off");
     size_t afterStop = st5->writes.size(); g_Now += 100; run(m);
     check(st5->writes.size() == afterStop, "after the hold expires nothing more is sent");
-    s5->rumble(1, 1, g_Now); run(m); g_Now += 40; s5->rumble(0, 0, g_Now); run(m); g_Now += 100; run(m);
+    s5->steamHaptic(steamRumble.data(), (int)steamRumble.size(), g_Now); run(m); g_Now += 40;
+    s5->steamHaptic(steamRumbleStop.data(), (int)steamRumbleStop.size(), g_Now); run(m); g_Now += 100; run(m);
     check(st5->writes.back() == motorStop() && st5->writes.size() == afterStop + 2, "a host stop ends the hold immediately");
+
+    // Ordinary host rumble (ConnListenerRumble). Hosts send it when the value changes and a zero
+    // to stop it, so it lasts until that zero: the hold above does not cut it off. A host
+    // that falls silent is bounded at 30 s, as SDL_GameControllerRumble(..., 30000) bounds an SDL pad.
+    st5->writes.clear();
+    s5->rumble(1234, 5678, g_Now); run(m);
+    check(st5->writes.size() == 1 && st5->writes[0] == std::vector<uint8_t>{0x80, 0, 0, 0, 0xd2, 0x04, 0, 0x2e, 0x16, 0}, "host rumble becomes a 0x80 report with the speeds at bytes 4-5 and 7-8");
+    for (int i = 0; i < 50; i++) { g_Now += 40; run(m); }
+    check(st5->countWrites(0x80) == 51 && !st5->wrote(motorStop()),
+          "one host rumble is still refreshed every 40 ms after 2 s, four times the Steam report hold");
+    s5->rumble(0, 0, g_Now); run(m);
+    check(st5->writes.back() == motorStop() && st5->countWrites(0x80) == 52, "the host's zero stops an ordinary rumble at once");
+    size_t afterZero = st5->writes.size(); g_Now += 200; run(m);
+    check(st5->writes.size() == afterZero, "nothing is refreshed after the host's zero");
+    st5->writes.clear();
+    s5->rumble(1, 2, g_Now); run(m);
+    for (int i = 0; i < 749; i++) { g_Now += 40; run(m); }      // 29.96 s
+    check(st5->countWrites(0x80) == 750 && !st5->wrote(motorStop()), "a rumble the host never stops is refreshed for just under 30 s");
+    g_Now += 40; run(m);                                          // 30 s
+    check(st5->writes.back() == motorStop() && st5->countWrites(0x80) == 751, "30 s after the host's last word the motors are stopped");
+    size_t afterCap = st5->writes.size(); g_Now += 1000; run(m);
+    check(st5->writes.size() == afterCap, "after the 30 s limit nothing more is sent");
+    // Whichever kind came last decides how long the rumble lives.
+    st5->writes.clear();
+    s5->rumble(3, 4, g_Now); run(m);
+    s5->steamHaptic(steamRumble.data(), (int)steamRumble.size(), g_Now); run(m);
+    g_Now += 540; run(m);
+    check(st5->writes.back() == motorStop(), "a Steam rumble report that replaces an ordinary rumble keeps its short hold");
+    st5->writes.clear();
+    s5->steamHaptic(steamRumble.data(), (int)steamRumble.size(), g_Now); run(m);
+    s5->rumble(3, 4, g_Now); run(m);
+    for (int i = 0; i < 25; i++) { g_Now += 40; run(m); }      // 1 s
+    check(!st5->wrote(motorStop()) && st5->writes.back() == (std::vector<uint8_t>{0x80, 0, 0, 0, 3, 0, 0, 4, 0, 0}),
+          "an ordinary rumble that replaces a Steam rumble report outlives the hold");
+    s5->rumble(0, 0, g_Now); run(m);
 
     // A tolerated transfer failure must not discard a motor-stop command.
     std::vector<uint8_t> stop = pulse(0, 0);
@@ -772,12 +867,25 @@ static void testWired()
     check(logCount("Steam Controller usb (USB slot 0): firmware build") == 1, "the wired attribute line says usb");
     check(ws->capabilities() == (LI_CCAP_ANALOG_TRIGGERS | LI_CCAP_RUMBLE | LI_CCAP_TOUCHPAD | LI_CCAP_BATTERY_STATE | LI_CCAP_GRIP_SENSE | LI_CCAP_STICK_TOUCH
           | LI_CCAP_STEAM_HAPTIC | LI_CCAP_SC26_BUTTONS | LI_CCAP_STEAM_ATTRIBUTES), "the wired link's capabilities follow its configuration (split pads, no motion)");
-    // Unlimited hold: the rumble repeats until the host stops it
-    wi->writes.clear(); ws->rumble(100, 200, g_Now); run(m);
+    // Unlimited hold: Steam's rumble report repeats until the host stops it
+    const std::vector<uint8_t> wiredSteamRumble{0x80, 0, 0, 0, 100, 0, 0, 200, 0, 0};
+    const std::vector<uint8_t> wiredSteamStop = motorStop();
+    wi->writes.clear(); ws->steamHaptic(wiredSteamRumble.data(), (int)wiredSteamRumble.size(), g_Now); run(m);
     for (int i = 0; i < 100; i++) { g_Now += 40; run(m); }
     check(wi->countWrites(0x80) == 101 && !wi->wrote(motorStop()), "rumble hold 0 repeats the effect indefinitely");
+    for (int i = 0; i < 800; i++) { g_Now += 40; run(m); }
+    check(wi->countWrites(0x80) == 901 && !wi->wrote(motorStop()), "with hold 0 a Steam rumble report is still repeated after 36 s");
+    ws->steamHaptic(wiredSteamStop.data(), (int)wiredSteamStop.size(), g_Now); run(m); g_Now += 200; run(m);
+    check(wi->writes.back() == motorStop() && wi->countWrites(0x80) == 902, "the host's stop ends an unlimited hold");
+    // The ordinary host rumble has its own 30 s limit, whatever the hold setting says.
+    wi->writes.clear(); ws->rumble(100, 200, g_Now); run(m);
+    for (int i = 0; i < 100; i++) { g_Now += 40; run(m); }
+    check(wi->countWrites(0x80) == 101 && !wi->wrote(motorStop()), "an ordinary rumble is refreshed until the host stops it");
+    for (int i = 0; i < 650; i++) { g_Now += 40; run(m); }
+    check(wi->writes.back() == motorStop() && wi->countWrites(0x80) == 751, "with hold 0 an ordinary rumble still ends at 30 s");
+    wi->writes.clear(); ws->rumble(100, 200, g_Now); run(m);
     ws->rumble(0, 0, g_Now); run(m); g_Now += 200; run(m);
-    check(wi->writes.back() == motorStop() && wi->countWrites(0x80) == 102, "the host's stop ends an unlimited hold");
+    check(wi->writes.back() == motorStop() && wi->countWrites(0x80) == 2, "the host's zero stops an ordinary rumble with hold 0");
 
     // A transient first settings failure must not permanently skip the one-time attributes.
     FakeTransport rio;
@@ -917,6 +1025,163 @@ static void testRumbleRoute()
           "a player nobody reports is unrouted unless a Steam link took it");
     host.shutdown();
     link->stop(g_Now);
+}
+
+// A 16-byte SDL joystick GUID from its 32 hex digits.
+static std::vector<uint8_t> guidBytes(const char* guid)
+{
+    std::vector<uint8_t> g = hex(guid);
+    g.resize(16, 0);
+    return g;
+}
+
+// Steam on the client PC (steamcontrollercoexist.h): the direct driver stays off where Steam
+// Input owns the controller, MOONLIGHT_SC26_HID overrides, SDL's Steam hidapi driver is switched
+// off in both cases, and Steam's virtual gamepad is kept out while the driver holds a controller.
+static void testSteamCoexistence()
+{
+    using Plan = DirectDriverPlan;
+    const ClientPlatform lnx = ClientPlatform::Linux, win = ClientPlatform::Windows, mac = ClientPlatform::MacOS;
+    const SteamClientEnvironment desktop;   // nothing set
+
+    // Gamescope detection
+    SteamClientEnvironment e;
+    e.xdgCurrentDesktop = "gamescope";
+    bool gamescope = runningUnderGamescope(e);
+    e.xdgCurrentDesktop = "KDE: Gamescope ";
+    gamescope &= runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.gamescopeWaylandDisplay = "gamescope-0";
+    gamescope &= runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.waylandDisplay = "gamescope-0";
+    gamescope &= runningUnderGamescope(e);
+    e.waylandDisplay = "/run/user/1000/gamescope-12";
+    gamescope &= runningUnderGamescope(e);
+    check(gamescope, "Gamescope is recognised by XDG_CURRENT_DESKTOP, GAMESCOPE_WAYLAND_DISPLAY or a gamescope-N WAYLAND_DISPLAY");
+    bool notGamescope = !runningUnderGamescope(desktop);
+    e = SteamClientEnvironment(); e.xdgCurrentDesktop = "KDE";
+    notGamescope &= !runningUnderGamescope(e);
+    e.xdgCurrentDesktop = "gamescopeish:GNOME";
+    notGamescope &= !runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.gamescopeWaylandDisplay = "";
+    notGamescope &= !runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.waylandDisplay = "wayland-0";
+    notGamescope &= !runningUnderGamescope(e);
+    e.waylandDisplay = "gamescope-0-ei";
+    notGamescope &= !runningUnderGamescope(e);
+    e.waylandDisplay = "gamescope-";
+    notGamescope &= !runningUnderGamescope(e);
+    check(notGamescope, "a desktop session, an empty GAMESCOPE_WAYLAND_DISPLAY and the gamescope-0-ei socket are not Gamescope");
+
+    // Steam launch detection
+    e = SteamClientEnvironment(); e.steamAppId = "480";
+    bool steam = launchedFromSteam(e);
+    e = SteamClientEnvironment(); e.steamAppId = "0"; e.steamGameId = "13835058055282163712";   // a non-Steam shortcut
+    steam &= launchedFromSteam(e);
+    e = SteamClientEnvironment(); e.enableSteamInput = " 1 ";
+    steam &= launchedFromSteam(e);
+    check(steam, "SteamAppId, SteamGameId or ENABLE_STEAM_INPUT says Moonlight was launched from Steam");
+    e = SteamClientEnvironment(); e.steamAppId = "0"; e.steamGameId = ""; e.enableSteamInput = " 0 ";
+    check(!launchedFromSteam(desktop) && !launchedFromSteam(e), "unset, empty and 0 are not a Steam launch");
+
+    // The plan
+    Plan p = planDirectDriver(true, lnx, desktop);
+    Plan pw = planDirectDriver(true, win, desktop);
+    check(p.start && p.disableSdlSteamHidapi && !p.steamOwnsController && p.reason == Plan::NoSteam
+          && pw.start && pw.disableSdlSteamHidapi && describeDirectDriverPlan(p).empty(),
+          "with no sign of Steam the direct driver starts and SDL's Steam hidapi driver is off, silently, as before");
+    SteamClientEnvironment deck; deck.xdgCurrentDesktop = "gamescope"; deck.gamescopeWaylandDisplay = "gamescope-0";
+    p = planDirectDriver(false, lnx, deck);
+    check(!p.start && !p.disableSdlSteamHidapi && p.reason == Plan::PreferenceOff && describeDirectDriverPlan(p).empty()
+          && !planDirectDriver(false, win, desktop).disableSdlSteamHidapi,
+          "with the preference off nothing is started or changed, wherever Moonlight runs");
+    p = planDirectDriver(true, lnx, deck);
+    std::string line = describeDirectDriverPlan(p);
+    check(!p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::Gamescope
+          && has(line, "not started") && has(line, "Gamescope") && has(line, "MOONLIGHT_SC26_HID=1"),
+          "under Gamescope the direct driver stays off, SDL's Steam hidapi driver too, and one line says why and how to force it");
+    p = planDirectDriver(true, win, deck);
+    check(p.start && p.reason == Plan::NoSteam && planDirectDriver(true, mac, deck).start,
+          "Gamescope variables only count on Linux");
+    SteamClientEnvironment fromSteam; fromSteam.steamGameId = "13835058055282163712";
+    bool declined = true;
+    for (ClientPlatform platform : {lnx, win, mac}) {
+        p = planDirectDriver(true, platform, fromSteam);
+        line = describeDirectDriverPlan(p);
+        declined &= !p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::SteamLaunch
+                    && has(line, "launched from Steam") && has(line, "MOONLIGHT_SC26_HID=1");
+    }
+    check(declined, "launched from Steam the direct driver stays off on Linux, Windows and macOS, with the reason and the override logged");
+
+    SteamClientEnvironment forced = deck; forced.directHid = "1";
+    p = planDirectDriver(true, lnx, forced);
+    line = describeDirectDriverPlan(p);
+    check(p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::ForcedOn
+          && has(line, "MOONLIGHT_SC26_HID=1") && has(line, "double input"),
+          "MOONLIGHT_SC26_HID=1 starts the driver under Gamescope and the line warns about double input");
+    forced = fromSteam; forced.directHid = " 1 ";
+    check(planDirectDriver(true, win, forced).start && !planDirectDriver(false, win, forced).start,
+          "the override also applies to a Steam launch, and never beats the preference");
+    forced = desktop; forced.directHid = "1";
+    check(planDirectDriver(true, win, forced).start && describeDirectDriverPlan(planDirectDriver(true, win, forced)).empty(),
+          "forcing the driver on where it would start anyway says nothing");
+    SteamClientEnvironment off = desktop; off.directHid = "0";
+    p = planDirectDriver(true, win, off);
+    check(!p.start && !p.disableSdlSteamHidapi && p.reason == Plan::ForcedOff && has(describeDirectDriverPlan(p), "MOONLIGHT_SC26_HID=0"),
+          "MOONLIGHT_SC26_HID=0 keeps the driver off and leaves SDL's own driver alone");
+    off = deck; off.directHid = "0";
+    p = planDirectDriver(true, lnx, off);
+    check(!p.start && p.disableSdlSteamHidapi && p.reason == Plan::ForcedOff,
+          "MOONLIGHT_SC26_HID=0 under Gamescope still keeps SDL's Steam hidapi driver off the controller");
+    SteamClientEnvironment odd = deck; odd.directHid = "yes";
+    check(!planDirectDriver(true, lnx, odd).start && planDirectDriver(true, lnx, odd).reason == Plan::Gamescope,
+          "an override other than 0 or 1 is ignored");
+    SteamClientEnvironment noVirtual = deck; noVirtual.allowSteamVirtualGamepad = "0";
+    p = planDirectDriver(true, lnx, noVirtual);
+    check(!p.start && !p.disableSdlSteamHidapi,
+          "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 keeps SDL's own driver for the physical controller");
+
+    // Steam's virtual gamepad by SDL joystick GUID
+    const std::vector<uint8_t> virtualPad = guidBytes("03000000de280000ff11000001000000");   // SDL_GameControllerDB's Steam Virtual Gamepad
+    const std::vector<uint8_t> virtualBus = guidBytes("ff000000de280000ff11000000000000");
+    const std::vector<uint8_t> wiredSc26 = guidBytes("03000000de2800000213000011010000");    // 28de:1302
+    const std::vector<uint8_t> dualSense = guidBytes("030000004c050000e60c000000016800");
+    const std::vector<uint8_t> xbox360v0 = guidBytes("030000005e0400008e02000000000000");
+    const std::vector<uint8_t> xbox360 = guidBytes("030000005e0400008e02000014010000");
+    const std::vector<uint8_t> named = guidBytes("05000000537465616d20566972740000");        // name form: no ids
+    uint16_t vendor = 1, product = 1, version = 1;
+    check(joystickGuidUsbIds(virtualPad.data(), vendor, product, version) && vendor == 0x28DE && product == 0x11FF && version == 1
+          && joystickGuidUsbIds(xbox360.data(), vendor, product, version) && vendor == 0x045E && product == 0x028E && version == 0x0114
+          && !joystickGuidUsbIds(named.data(), vendor, product, version) && vendor == 0 && product == 0,
+          "vendor, product and version are read from a standard SDL joystick GUID and not from a name-based one");
+    bool isVirtual = true, notVirtual = true;
+    for (ClientPlatform platform : {lnx, win, mac}) {
+        isVirtual &= isSteamVirtualGamepadGuid(virtualPad.data(), platform) && isSteamVirtualGamepadGuid(virtualBus.data(), platform);
+        notVirtual &= !isSteamVirtualGamepadGuid(wiredSc26.data(), platform) && !isSteamVirtualGamepadGuid(dualSense.data(), platform)
+                      && !isSteamVirtualGamepadGuid(xbox360.data(), platform) && !isSteamVirtualGamepadGuid(named.data(), platform);
+    }
+    check(isVirtual && notVirtual, "28de:11ff is Steam's virtual gamepad on every platform; the controller itself and other pads are not");
+    check(isSteamVirtualGamepadGuid(xbox360v0.data(), mac) && !isSteamVirtualGamepadGuid(xbox360v0.data(), win)
+          && !isSteamVirtualGamepadGuid(xbox360v0.data(), lnx),
+          "on macOS Steam's virtual gamepad is the Xbox 360 pad with version 0; elsewhere that is a real pad");
+
+    // The duplicate-pad filter
+    SteamVirtualGamepadFilter filter;
+    check(!filter.hiding() && !filter.shouldHide(virtualPad.data(), lnx),
+          "with no controller held by the driver Steam's virtual gamepad is an ordinary gamepad");
+    check(filter.setDirectControllers(0) == SteamVirtualGamepadFilter::NoChange
+          && filter.setDirectControllers(1) == SteamVirtualGamepadFilter::HideVirtualPads && filter.hiding(),
+          "the first controller the driver holds asks for the open virtual pads to be dropped");
+    check(filter.shouldHide(virtualPad.data(), lnx) && !filter.shouldHide(dualSense.data(), lnx) && !filter.shouldHide(wiredSc26.data(), lnx),
+          "while a controller is held Steam's virtual gamepad is kept out and other pads are not");
+    check(filter.setDirectControllers(2) == SteamVirtualGamepadFilter::NoChange
+          && filter.setDirectControllers(1) == SteamVirtualGamepadFilter::NoChange && filter.shouldHide(virtualPad.data(), lnx),
+          "a second controller coming and going changes nothing");
+    check(filter.setDirectControllers(0) == SteamVirtualGamepadFilter::ReadmitVirtualPads && !filter.hiding()
+          && !filter.shouldHide(virtualPad.data(), lnx),
+          "when the last controller leaves the virtual pads that were kept out are added back");
+    check(filter.setDirectControllers(1) == SteamVirtualGamepadFilter::HideVirtualPads
+          && filter.setDirectControllers(0) == SteamVirtualGamepadFilter::NoChange,
+          "nothing is added back when no virtual pad was kept out");
 }
 
 // A 64-byte feature report 1 frame from its leading bytes.
@@ -1429,6 +1694,46 @@ static void testReconnectOutputSchedule()
     }
 }
 
+// An ordinary host rumble that is still running ends with the controller's link and with the
+// stream, over every connection, and is not refreshed afterwards.
+static void testOrdinaryRumbleEnds()
+{
+    for (uint16_t product : {PRODUCT_WIRED, PRODUCT_PUCK, PRODUCT_BLE}) {
+        FakeTransport io;
+        io.add("rumble", product, product == PRODUCT_PUCK ? 2 : 0, VENDOR_USAGE_PAGE);
+        Events events;
+        SteamControllerConfig config;
+        SteamControllerManager manager(io, config, 500, &events);
+        run(manager);
+        auto link = manager.links()[0];
+        auto device = io.state("rumble");
+        input(*link, state(0x45)); run(manager);
+        device->writes.clear();
+        link->rumble(100, 200, g_Now); run(manager);
+        for (int i = 0; i < 50; i++) { g_Now += 40; run(manager); }
+        check(device->countWrites(0x80) == 51 && !device->wrote(motorStop()), "an ordinary rumble is refreshed for 2 s on this connection");
+        // The controller goes away (stale state): the refresh ends with its generation.
+        g_Now += 3000; link->checkStale(g_Now);
+        size_t afterLoss = device->writes.size();
+        g_Now += 200; run(manager);
+        check(!link->connected() && device->writes.size() == afterLoss, "a controller that is gone gets no further rumble refresh");
+        input(*link, state(0x45)); run(manager);
+        g_Now += 200; run(manager);
+        check(link->connected() && device->countWrites(0x80) == 51, "the old rumble does not resume on the reconnected controller");
+        // Stream end: the stop sequence turns the motors off and nothing follows it.
+        device->writes.clear();
+        link->rumble(100, 200, g_Now); run(manager);
+        g_Now += 40; run(manager);
+        manager.stop(g_Now);
+        size_t afterStop = device->writes.size();
+        int stops = 0;
+        for (auto& w : device->writes) if (w == motorStop()) stops++;
+        g_Now += 1000;
+        check(device->countWrites(0x80) == 3 && stops == 1 && device->writes.size() == afterStop && !link->rumble(100, 200, g_Now),
+              "the end of the stream stops a running ordinary rumble and accepts no new one");
+    }
+}
+
 // The three Bluetooth LE haptic knobs (ported from the Android BLE driver): off by default, and
 // never applied to a USB or puck link in the same session.
 static void testBleHapticKnobs()
@@ -1621,7 +1926,7 @@ static void testSamePathCollections()
     run(manager2);
     check(manager2.links().size() == 1 && manager2.links()[0]->isBle()
           && has(logLine("opened ble/hidraw14"), "Bluetooth LE node, feature report 1 read unanswered) as Bluetooth LE slot 0")
-          && !logLine("kept as the Bluetooth LE controller's only hidraw node").empty(),
+          && !logLine("kept as the Bluetooth LE controller's only HID node").empty(),
           "the keep policy keeps a Bluetooth LE node whose probe is unanswered, and says so");
     manager2.stop(0);
     // Windows/macOS policy (the default): the same node is a collection that did not answer and
@@ -1636,7 +1941,7 @@ static void testSamePathCollections()
     run(manager3);
     check(manager3.links().empty()
           && has(logLine("ble/hidraw15 (product 0x1303, interface -1, usage page 0x0001) did not answer"), "not the vendor collection, left alone until it is re-enumerated")
-          && logLine("kept as the Bluetooth LE controller's only hidraw node").empty(),
+          && logLine("kept as the Bluetooth LE controller's only HID node").empty(),
           "the default policy rejects the same unanswered Bluetooth LE node");
     manager3.stop(0);
     FakeTransport io4;
@@ -1649,6 +1954,68 @@ static void testSamePathCollections()
     check(manager4.links().empty() && !logLine("usb/if0 (product 0x1302, interface 0, usage page 0x0001) did not answer").empty(),
           "the keep policy applies to Bluetooth LE nodes only; an unanswered USB collection is still rejected");
     manager4.stop(0);
+
+    // The platform defaults (what the runner passes). macOS lists one HID device per Bluetooth LE
+    // controller, with usage page 0x0001 (Generic Desktop) as often as 0xFF00 (nightjar#324): it
+    // is kept like Linux's single hidraw node. USB and puck nodes are never kept on any platform.
+    check(SteamControllerConfig::keepsUnansweredBleNodes(ClientPlatform::Linux)
+          && !SteamControllerConfig::keepsUnansweredBleNodes(ClientPlatform::Windows)
+          && !SteamControllerConfig::keepsUnansweredBleNodes(ClientPlatform::Other)
+          && !SteamControllerConfig{}.keepUnansweredBleNodes,
+          "Linux keeps an unanswered Bluetooth LE node by default; Windows and unknown platforms do not");
+    check(SteamControllerConfig::keepsUnansweredBleNodes(ClientPlatform::MacOS),
+          "macOS keeps an unanswered Bluetooth LE node by default");
+    struct PlatformRun { size_t links = 0; bool ble = false, keptLine = false, usbRejected = false, puckRejected = false, oddOpened = false; };
+    auto runPlatform = [](ClientPlatform platform) {
+        FakeTransport io;
+        io.add("bt/controller", PRODUCT_BLE, -1, 0x0001);   // the controller's one node, Generic Desktop
+        io.add("bt/odd", PRODUCT_BLE, 1, 0x0001);           // no Bluetooth HID device has interface 1
+        io.add("usb/if0", PRODUCT_WIRED, 0, 0x0001);
+        io.add("puck/if2", PRODUCT_PUCK, 2, 0x0001);
+        io.probeFails = {"bt/controller", "usb/if0", "puck/if2"};
+        g_Log.clear();
+        Events events;
+        SteamControllerConfig cfg;
+        cfg.keepUnansweredBleNodes = SteamControllerConfig::keepsUnansweredBleNodes(platform);
+        SteamControllerManager manager(io, cfg, 500, &events);
+        run(manager);
+        PlatformRun r;
+        auto links = manager.links();
+        r.links = links.size();
+        r.ble = links.size() == 1 && links[0]->isBle() && links[0]->info().path == "bt/controller";
+        r.keptLine = has(logLine("opened bt/controller"), "usage page 0x0001; Bluetooth LE node, feature report 1 read unanswered) as Bluetooth LE slot 0")
+                     && !logLine("bt/controller (product 0x1303, usage page 0x0001) did not answer a feature report 1 read; kept as the Bluetooth LE controller's only HID node").empty();
+        r.usbRejected = !logLine("usb/if0 (product 0x1302, interface 0, usage page 0x0001) did not answer").empty() && !io.state("usb/if0")->open;
+        r.puckRejected = !logLine("puck/if2 (product 0x1304, interface 2, usage page 0x0001) did not answer").empty() && !io.state("puck/if2")->open;
+        for (const auto& path : io.opened) r.oddOpened |= path == "bt/odd";
+        manager.stop(0);
+        return r;
+    };
+    PlatformRun macRun = runPlatform(ClientPlatform::MacOS);
+    check(macRun.links == 1 && macRun.ble && macRun.keptLine,
+          "macOS: a Bluetooth LE node on usage page 0x0001 whose probe is unanswered is kept as the controller, and said so");
+    check(macRun.usbRejected && macRun.puckRejected && !macRun.oddOpened,
+          "macOS: unanswered USB and puck collections are still rejected, and a Bluetooth node with interface 1 is not a candidate");
+    PlatformRun winRun = runPlatform(ClientPlatform::Windows);
+    check(winRun.links == 0 && !winRun.keptLine && winRun.usbRejected && winRun.puckRejected && !winRun.oddOpened
+          && !logLine("bt/controller (product 0x1303, interface -1, usage page 0x0001) did not answer").empty(),
+          "Windows: the same unanswered Bluetooth LE collection is rejected, as before");
+    PlatformRun linuxRun = runPlatform(ClientPlatform::Linux);
+    check(linuxRun.links == 1 && linuxRun.ble && linuxRun.keptLine && linuxRun.usbRejected && linuxRun.puckRejected && !linuxRun.oddOpened,
+          "Linux: the unanswered Bluetooth LE node is kept and USB and puck collections are rejected, as before");
+    // A macOS node on 0x0001 that does answer needs no policy: it is opened by the probe, without the warning.
+    FakeTransport io5;
+    io5.add("bt/answers", PRODUCT_BLE, -1, 0x0001);
+    g_Log.clear();
+    Events events5;
+    SteamControllerConfig macCfg;
+    macCfg.keepUnansweredBleNodes = SteamControllerConfig::keepsUnansweredBleNodes(ClientPlatform::MacOS);
+    SteamControllerManager manager5(io5, macCfg, 500, &events5);
+    run(manager5);
+    check(manager5.links().size() == 1 && has(logLine("opened bt/answers"), "usage page 0x0001; accepted a feature report 1 read) as Bluetooth LE slot 0")
+          && logLine("kept as the Bluetooth LE controller's only HID node").empty(),
+          "macOS: a Bluetooth LE node on usage page 0x0001 that answers the probe is opened by it");
+    manager5.stop(0);
 }
 
 int main()
@@ -1664,12 +2031,14 @@ int main()
         testOpenRetry();
         testHostFeedbackGeneration();
         testRumbleRoute();
+        testSteamCoexistence();
         testHostFocusPolicy();
         testHostQuitCombo();
         testHostFocusTouchAndMotion();
         testBle();
         testBleHapticKnobs();
         testReconnectOutputSchedule();
+        testOrdinaryRumbleEnds();
         testSamePathCollections();
     }
     catch (const std::exception& ex) {

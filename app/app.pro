@@ -178,6 +178,8 @@ macx {
     }
 
     LIBS += -lobjc -framework VideoToolbox -framework AVFoundation -framework CoreVideo -framework CoreGraphics -framework CoreMedia -framework AppKit -framework Metal -framework QuartzCore
+    # IOHIDCheckAccess / IOHIDRequestAccess (Input Monitoring) for the Steam Controller (2026) driver
+    LIBS += -framework IOKit
     CONFIG += ffmpeg
 }
 
@@ -245,11 +247,14 @@ HEADERS += \
     streaming/input/dualsensehid.h \
     streaming/input/dualsensebtaudio.h \
     streaming/input/steamcontroller/steamcontrollerprotocol.h \
+    streaming/input/steamcontroller/steamcontrollerplatform.h \
     streaming/input/steamcontroller/steamcontrollerattributes.h \
     streaming/input/steamcontroller/steamcontrollercore.h \
     streaming/input/steamcontroller/steamcontrollerlink.h \
     streaming/input/rumbleroute.h \
     streaming/input/steamcontroller/steamcontrollerhost.h \
+    streaming/input/steamcontroller/steamcontrollercoexist.h \
+    streaming/input/steamcontroller/steamclientprocess.h \
     streaming/input/steamcontroller/steamcontrollersdl.h \
     streaming/input/gamepadstickmerge.h \
     streaming/input/dualsensetriggers.h \
