@@ -324,8 +324,12 @@ static void testAttributes()
 struct CoreSink : SteamControllerSink {
     int states = 0, flags = 0; uint8_t lt = 0, rt = 0; short lsX = 0, lsY = 0, rsX = 0, rsY = 0;
     std::vector<Events::Touch> touch; std::vector<Events::Motion> motion; int battery = -1, percent = -1;
-    void steamState(int f, uint8_t a, uint8_t b, short x, short y, short rx, short ry) override { states++; flags = f; lt = a; rt = b; lsX = x; lsY = y; rsX = rx; rsY = ry; }
-    void steamTouch(uint8_t pad, uint8_t ev, uint32_t ptr, float x, float y, float p) override { touch.push_back({0, pad, ev, ptr, x, y, p}); }
+    std::string order;   // the sequence of calls: S state, D/M/U pad down, move, up
+    void steamState(int f, uint8_t a, uint8_t b, short x, short y, short rx, short ry) override { order += 'S'; states++; flags = f; lt = a; rt = b; lsX = x; lsY = y; rsX = rx; rsY = ry; }
+    void steamTouch(uint8_t pad, uint8_t ev, uint32_t ptr, float x, float y, float p) override {
+        order += ev == LI_TOUCH_EVENT_DOWN ? 'D' : ev == LI_TOUCH_EVENT_MOVE ? 'M' : ev == LI_TOUCH_EVENT_UP ? 'U' : '?';
+        touch.push_back({0, pad, ev, ptr, x, y, p});
+    }
     void steamMotion(uint8_t type, float x, float y, float z) override { motion.push_back({0, type, x, y, z}); }
     void steamBattery(uint8_t s, uint8_t p) override { battery = s; percent = p; }
 };
@@ -383,6 +387,57 @@ static void testCore()
     check(split.touch.size() == 4 && split.touch[3].event == LI_TOUCH_EVENT_UP && split.touch[3].ptr == 1 && split.touch[3].pad == 0, "releaseTouches sends UP for the pad still down");
     scored.releaseTouches();
     check(split.touch.size() == 4, "releaseTouches is idempotent");
+
+    // Order within one report. The host builds a report from every packet it gets, so a changed
+    // state sent ahead of the pad's MOVE or UP gives one report with the new buttons and the old
+    // pad position, and the new position a moment later. MOVE and UP go first; DOWN goes last so
+    // that the state always precedes a first contact.
+    {
+        CoreSink os; SteamControllerCore ocore(dualMotion, &os);   // no motion rate set: no IMU calls
+        std::vector<uint8_t> r = state(0x42);
+        r[5] &= (uint8_t)~0x02;                                    // left pad (bit 25) not touched, right pad is
+        ocore.handleState(r.data(), 54, 1, false, 0);
+        check(os.order == "SD" && os.touch.back().pad == 1, "first report: the controller state, then DOWN for the pad already touched");
+        os.order.clear();
+        r[2] ^= 0x02; put16(r, 24, 8192);                          // B changes and the right pad moves
+        ocore.handleState(r.data(), 54, 1, false, 4);
+        check(os.order == "MS" && os.touch.back().pad == 1 && near(os.touch.back().x, .625f) && (os.flags & B_FLAG),
+              "button change + pad move: MOVE goes out before the state");
+        os.order.clear();
+        put16(r, 10, 8192); put16(r, 24, 4096);                    // the left stick and the right pad move
+        ocore.handleState(r.data(), 54, 1, false, 8);
+        check(os.order == "MS" && os.lsX == 8192, "stick change + pad move: MOVE goes out before the state");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] |= 0x02;                                // B changes and the left pad is touched; the right pad rests
+        ocore.handleState(r.data(), 54, 1, false, 12);
+        check(os.order == "SD" && os.touch.back().pad == 0 && os.touch.back().event == LI_TOUCH_EVENT_DOWN && !(os.flags & B_FLAG),
+              "button change + first touch: the state goes out before DOWN");
+        os.order.clear();
+        r[2] ^= 0x02; r[4] &= (uint8_t)~0x20;                      // B changes and the right pad (bit 21) is lifted
+        ocore.handleState(r.data(), 54, 1, false, 16);
+        check(os.order == "US" && os.touch.back().pad == 1 && os.touch.back().event == LI_TOUCH_EVENT_UP && (os.flags & B_FLAG),
+              "button change + lift: UP goes out before the state");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] &= (uint8_t)~0x02; r[4] |= 0x20;        // B changes, the left pad lifts, the right pad is touched
+        ocore.handleState(r.data(), 54, 1, false, 20);
+        check(os.order == "USD" && os.touch[os.touch.size() - 2].pad == 0 && os.touch[os.touch.size() - 2].event == LI_TOUCH_EVENT_UP
+              && os.touch.back().pad == 1 && os.touch.back().event == LI_TOUCH_EVENT_DOWN,
+              "one pad lifting and the other touching around a button change: UP, state, DOWN");
+        os.order.clear();
+        r[2] ^= 0x02; r[5] |= 0x02; put16(r, 24, 2048);            // B changes, the left pad is touched, the right pad moves
+        ocore.handleState(r.data(), 54, 1, false, 24);
+        check(os.order == "MSD" && os.touch[os.touch.size() - 2].pad == 1 && os.touch.back().pad == 0,
+              "one pad moving and the other touching around a button change: MOVE, state, DOWN");
+        os.order.clear();
+        put16(r, 18, 4096); put16(r, 24, 1024);                    // both pads move, nothing else changes
+        ocore.handleState(r.data(), 54, 1, false, 28);
+        check(os.order == "MM" && os.touch[os.touch.size() - 2].pad == 0 && os.touch.back().pad == 1,
+              "an unchanged state is still skipped and the pads keep their left, right order");
+        os.order.clear();
+        ocore.resetInputState();
+        ocore.handleState(r.data(), 54, 1, false, 32);
+        check(os.order == "SDD", "after a reset the state is resent first, then both pad DOWNs");
+    }
 
     // 0x45 and 0x47 layouts
     CoreSink wl;

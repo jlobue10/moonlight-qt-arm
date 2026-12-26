@@ -161,6 +161,24 @@ void SteamControllerCore::handleState(const uint8_t* p, int size, int offset, bo
     if (m_Config.stickStretch) {
         calibrateSticks(leftStickX, leftStickY, rightStickX, rightStickY);
     }
+
+    // Touchpads: normalised 0..1 with (0,0) top-left, as SDL does; pressure 0..1
+    int padShift = timestampedPads ? 2 : 0;
+    bool lTouch = bit(buttons, BTN_LPAD_TOUCH);
+    bool rTouch = bit(buttons, BTN_RPAD_TOUCH);
+    int16_t lPadX = s16(p, offset + 17 + padShift), lPadY = s16(p, offset + 19 + padShift);
+    int16_t rPadX = s16(p, offset + 23 + padShift), rPadY = s16(p, offset + 25 + padShift);
+    uint16_t lPadPressure = u16(p, offset + 21 + padShift), rPadPressure = u16(p, offset + 27 + padShift);
+    // The host builds a report from every packet. With the state sent first, a button or stick
+    // that changes in the same sample as a pad move or lift gave one report with the new state
+    // and the old pad position, and the new position microseconds later. So a pad's MOVE and UP
+    // go out before the state. Its DOWN goes out after, so the state precedes a first contact.
+    // (The rule Rubylight/Nightjar applies, nightjar#395.)
+    bool lDown = lTouch && !m_LeftPadTouched;
+    bool rDown = rTouch && !m_RightPadTouched;
+    if (!lDown) m_LeftPadTouched = updatePad(0, m_LeftPadTouched, lTouch, lPadX, lPadY, lPadPressure);
+    if (!rDown) m_RightPadTouched = updatePad(1, m_RightPadTouched, rTouch, rPadX, rPadY, rPadPressure);
+
     // The firmware streams at 250 Hz whether or not anything moved; the host keeps the last state.
     if (!(m_ReportedStateValid && flags == m_ReportedButtonFlags
           && leftTrigger == m_ReportedLeftTrigger && rightTrigger == m_ReportedRightTrigger
@@ -179,14 +197,9 @@ void SteamControllerCore::handleState(const uint8_t* p, int size, int offset, bo
                            toWireStick(rightStickX), toWireStick(-rightStickY));
     }
 
-    // Touchpads: normalised 0..1 with (0,0) top-left, as SDL does; pressure 0..1
-    int padShift = timestampedPads ? 2 : 0;
-    bool lTouch = bit(buttons, BTN_LPAD_TOUCH);
-    bool rTouch = bit(buttons, BTN_RPAD_TOUCH);
-    m_LeftPadTouched = updatePad(0, m_LeftPadTouched, lTouch, s16(p, offset + 17 + padShift),
-                                 s16(p, offset + 19 + padShift), u16(p, offset + 21 + padShift));
-    m_RightPadTouched = updatePad(1, m_RightPadTouched, rTouch, s16(p, offset + 23 + padShift),
-                                  s16(p, offset + 25 + padShift), u16(p, offset + 27 + padShift));
+    // A pad touched for the first time in this sample: DOWN after the state (see above).
+    if (lDown) m_LeftPadTouched = updatePad(0, false, true, lPadX, lPadY, lPadPressure);
+    if (rDown) m_RightPadTouched = updatePad(1, false, true, rPadX, rPadY, rPadPressure);
 
     if (m_Config.motion) {
         // Raw IMU: gyro full scale 2000 deg/s, accel 2 g. Axis order follows SDL's Triton driver.
