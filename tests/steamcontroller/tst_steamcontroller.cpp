@@ -6,6 +6,7 @@
 #include "../../app/streaming/input/rumbleroute.h"
 #include "../../app/streaming/input/steamcontroller/steamcontrollerlink.h"
 #include "../../app/streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "../../app/streaming/input/steamcontroller/steamcontrollercoexist.h"
 #include "support/SDL_compat.h"
 
 #include <algorithm>
@@ -1026,6 +1027,163 @@ static void testRumbleRoute()
     link->stop(g_Now);
 }
 
+// A 16-byte SDL joystick GUID from its 32 hex digits.
+static std::vector<uint8_t> guidBytes(const char* guid)
+{
+    std::vector<uint8_t> g = hex(guid);
+    g.resize(16, 0);
+    return g;
+}
+
+// Steam on the client PC (steamcontrollercoexist.h): the direct driver stays off where Steam
+// Input owns the controller, MOONLIGHT_SC26_HID overrides, SDL's Steam hidapi driver is switched
+// off in both cases, and Steam's virtual gamepad is kept out while the driver holds a controller.
+static void testSteamCoexistence()
+{
+    using Plan = DirectDriverPlan;
+    const ClientPlatform lnx = ClientPlatform::Linux, win = ClientPlatform::Windows, mac = ClientPlatform::MacOS;
+    const SteamClientEnvironment desktop;   // nothing set
+
+    // Gamescope detection
+    SteamClientEnvironment e;
+    e.xdgCurrentDesktop = "gamescope";
+    bool gamescope = runningUnderGamescope(e);
+    e.xdgCurrentDesktop = "KDE: Gamescope ";
+    gamescope &= runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.gamescopeWaylandDisplay = "gamescope-0";
+    gamescope &= runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.waylandDisplay = "gamescope-0";
+    gamescope &= runningUnderGamescope(e);
+    e.waylandDisplay = "/run/user/1000/gamescope-12";
+    gamescope &= runningUnderGamescope(e);
+    check(gamescope, "Gamescope is recognised by XDG_CURRENT_DESKTOP, GAMESCOPE_WAYLAND_DISPLAY or a gamescope-N WAYLAND_DISPLAY");
+    bool notGamescope = !runningUnderGamescope(desktop);
+    e = SteamClientEnvironment(); e.xdgCurrentDesktop = "KDE";
+    notGamescope &= !runningUnderGamescope(e);
+    e.xdgCurrentDesktop = "gamescopeish:GNOME";
+    notGamescope &= !runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.gamescopeWaylandDisplay = "";
+    notGamescope &= !runningUnderGamescope(e);
+    e = SteamClientEnvironment(); e.waylandDisplay = "wayland-0";
+    notGamescope &= !runningUnderGamescope(e);
+    e.waylandDisplay = "gamescope-0-ei";
+    notGamescope &= !runningUnderGamescope(e);
+    e.waylandDisplay = "gamescope-";
+    notGamescope &= !runningUnderGamescope(e);
+    check(notGamescope, "a desktop session, an empty GAMESCOPE_WAYLAND_DISPLAY and the gamescope-0-ei socket are not Gamescope");
+
+    // Steam launch detection
+    e = SteamClientEnvironment(); e.steamAppId = "480";
+    bool steam = launchedFromSteam(e);
+    e = SteamClientEnvironment(); e.steamAppId = "0"; e.steamGameId = "13835058055282163712";   // a non-Steam shortcut
+    steam &= launchedFromSteam(e);
+    e = SteamClientEnvironment(); e.enableSteamInput = " 1 ";
+    steam &= launchedFromSteam(e);
+    check(steam, "SteamAppId, SteamGameId or ENABLE_STEAM_INPUT says Moonlight was launched from Steam");
+    e = SteamClientEnvironment(); e.steamAppId = "0"; e.steamGameId = ""; e.enableSteamInput = " 0 ";
+    check(!launchedFromSteam(desktop) && !launchedFromSteam(e), "unset, empty and 0 are not a Steam launch");
+
+    // The plan
+    Plan p = planDirectDriver(true, lnx, desktop);
+    Plan pw = planDirectDriver(true, win, desktop);
+    check(p.start && p.disableSdlSteamHidapi && !p.steamOwnsController && p.reason == Plan::NoSteam
+          && pw.start && pw.disableSdlSteamHidapi && describeDirectDriverPlan(p).empty(),
+          "with no sign of Steam the direct driver starts and SDL's Steam hidapi driver is off, silently, as before");
+    SteamClientEnvironment deck; deck.xdgCurrentDesktop = "gamescope"; deck.gamescopeWaylandDisplay = "gamescope-0";
+    p = planDirectDriver(false, lnx, deck);
+    check(!p.start && !p.disableSdlSteamHidapi && p.reason == Plan::PreferenceOff && describeDirectDriverPlan(p).empty()
+          && !planDirectDriver(false, win, desktop).disableSdlSteamHidapi,
+          "with the preference off nothing is started or changed, wherever Moonlight runs");
+    p = planDirectDriver(true, lnx, deck);
+    std::string line = describeDirectDriverPlan(p);
+    check(!p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::Gamescope
+          && has(line, "not started") && has(line, "Gamescope") && has(line, "MOONLIGHT_SC26_HID=1"),
+          "under Gamescope the direct driver stays off, SDL's Steam hidapi driver too, and one line says why and how to force it");
+    p = planDirectDriver(true, win, deck);
+    check(p.start && p.reason == Plan::NoSteam && planDirectDriver(true, mac, deck).start,
+          "Gamescope variables only count on Linux");
+    SteamClientEnvironment fromSteam; fromSteam.steamGameId = "13835058055282163712";
+    bool declined = true;
+    for (ClientPlatform platform : {lnx, win, mac}) {
+        p = planDirectDriver(true, platform, fromSteam);
+        line = describeDirectDriverPlan(p);
+        declined &= !p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::SteamLaunch
+                    && has(line, "launched from Steam") && has(line, "MOONLIGHT_SC26_HID=1");
+    }
+    check(declined, "launched from Steam the direct driver stays off on Linux, Windows and macOS, with the reason and the override logged");
+
+    SteamClientEnvironment forced = deck; forced.directHid = "1";
+    p = planDirectDriver(true, lnx, forced);
+    line = describeDirectDriverPlan(p);
+    check(p.start && p.steamOwnsController && p.disableSdlSteamHidapi && p.reason == Plan::ForcedOn
+          && has(line, "MOONLIGHT_SC26_HID=1") && has(line, "double input"),
+          "MOONLIGHT_SC26_HID=1 starts the driver under Gamescope and the line warns about double input");
+    forced = fromSteam; forced.directHid = " 1 ";
+    check(planDirectDriver(true, win, forced).start && !planDirectDriver(false, win, forced).start,
+          "the override also applies to a Steam launch, and never beats the preference");
+    forced = desktop; forced.directHid = "1";
+    check(planDirectDriver(true, win, forced).start && describeDirectDriverPlan(planDirectDriver(true, win, forced)).empty(),
+          "forcing the driver on where it would start anyway says nothing");
+    SteamClientEnvironment off = desktop; off.directHid = "0";
+    p = planDirectDriver(true, win, off);
+    check(!p.start && !p.disableSdlSteamHidapi && p.reason == Plan::ForcedOff && has(describeDirectDriverPlan(p), "MOONLIGHT_SC26_HID=0"),
+          "MOONLIGHT_SC26_HID=0 keeps the driver off and leaves SDL's own driver alone");
+    off = deck; off.directHid = "0";
+    p = planDirectDriver(true, lnx, off);
+    check(!p.start && p.disableSdlSteamHidapi && p.reason == Plan::ForcedOff,
+          "MOONLIGHT_SC26_HID=0 under Gamescope still keeps SDL's Steam hidapi driver off the controller");
+    SteamClientEnvironment odd = deck; odd.directHid = "yes";
+    check(!planDirectDriver(true, lnx, odd).start && planDirectDriver(true, lnx, odd).reason == Plan::Gamescope,
+          "an override other than 0 or 1 is ignored");
+    SteamClientEnvironment noVirtual = deck; noVirtual.allowSteamVirtualGamepad = "0";
+    p = planDirectDriver(true, lnx, noVirtual);
+    check(!p.start && !p.disableSdlSteamHidapi,
+          "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 keeps SDL's own driver for the physical controller");
+
+    // Steam's virtual gamepad by SDL joystick GUID
+    const std::vector<uint8_t> virtualPad = guidBytes("03000000de280000ff11000001000000");   // SDL_GameControllerDB's Steam Virtual Gamepad
+    const std::vector<uint8_t> virtualBus = guidBytes("ff000000de280000ff11000000000000");
+    const std::vector<uint8_t> wiredSc26 = guidBytes("03000000de2800000213000011010000");    // 28de:1302
+    const std::vector<uint8_t> dualSense = guidBytes("030000004c050000e60c000000016800");
+    const std::vector<uint8_t> xbox360v0 = guidBytes("030000005e0400008e02000000000000");
+    const std::vector<uint8_t> xbox360 = guidBytes("030000005e0400008e02000014010000");
+    const std::vector<uint8_t> named = guidBytes("05000000537465616d20566972740000");        // name form: no ids
+    uint16_t vendor = 1, product = 1, version = 1;
+    check(joystickGuidUsbIds(virtualPad.data(), vendor, product, version) && vendor == 0x28DE && product == 0x11FF && version == 1
+          && joystickGuidUsbIds(xbox360.data(), vendor, product, version) && vendor == 0x045E && product == 0x028E && version == 0x0114
+          && !joystickGuidUsbIds(named.data(), vendor, product, version) && vendor == 0 && product == 0,
+          "vendor, product and version are read from a standard SDL joystick GUID and not from a name-based one");
+    bool isVirtual = true, notVirtual = true;
+    for (ClientPlatform platform : {lnx, win, mac}) {
+        isVirtual &= isSteamVirtualGamepadGuid(virtualPad.data(), platform) && isSteamVirtualGamepadGuid(virtualBus.data(), platform);
+        notVirtual &= !isSteamVirtualGamepadGuid(wiredSc26.data(), platform) && !isSteamVirtualGamepadGuid(dualSense.data(), platform)
+                      && !isSteamVirtualGamepadGuid(xbox360.data(), platform) && !isSteamVirtualGamepadGuid(named.data(), platform);
+    }
+    check(isVirtual && notVirtual, "28de:11ff is Steam's virtual gamepad on every platform; the controller itself and other pads are not");
+    check(isSteamVirtualGamepadGuid(xbox360v0.data(), mac) && !isSteamVirtualGamepadGuid(xbox360v0.data(), win)
+          && !isSteamVirtualGamepadGuid(xbox360v0.data(), lnx),
+          "on macOS Steam's virtual gamepad is the Xbox 360 pad with version 0; elsewhere that is a real pad");
+
+    // The duplicate-pad filter
+    SteamVirtualGamepadFilter filter;
+    check(!filter.hiding() && !filter.shouldHide(virtualPad.data(), lnx),
+          "with no controller held by the driver Steam's virtual gamepad is an ordinary gamepad");
+    check(filter.setDirectControllers(0) == SteamVirtualGamepadFilter::NoChange
+          && filter.setDirectControllers(1) == SteamVirtualGamepadFilter::HideVirtualPads && filter.hiding(),
+          "the first controller the driver holds asks for the open virtual pads to be dropped");
+    check(filter.shouldHide(virtualPad.data(), lnx) && !filter.shouldHide(dualSense.data(), lnx) && !filter.shouldHide(wiredSc26.data(), lnx),
+          "while a controller is held Steam's virtual gamepad is kept out and other pads are not");
+    check(filter.setDirectControllers(2) == SteamVirtualGamepadFilter::NoChange
+          && filter.setDirectControllers(1) == SteamVirtualGamepadFilter::NoChange && filter.shouldHide(virtualPad.data(), lnx),
+          "a second controller coming and going changes nothing");
+    check(filter.setDirectControllers(0) == SteamVirtualGamepadFilter::ReadmitVirtualPads && !filter.hiding()
+          && !filter.shouldHide(virtualPad.data(), lnx),
+          "when the last controller leaves the virtual pads that were kept out are added back");
+    check(filter.setDirectControllers(1) == SteamVirtualGamepadFilter::HideVirtualPads
+          && filter.setDirectControllers(0) == SteamVirtualGamepadFilter::NoChange,
+          "nothing is added back when no virtual pad was kept out");
+}
+
 // A 64-byte feature report 1 frame from its leading bytes.
 static std::vector<uint8_t> frame64(const char* leading)
 {
@@ -1811,6 +1969,7 @@ int main()
         testOpenRetry();
         testHostFeedbackGeneration();
         testRumbleRoute();
+        testSteamCoexistence();
         testHostFocusPolicy();
         testHostQuitCombo();
         testHostFocusTouchAndMotion();

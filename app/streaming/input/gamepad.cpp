@@ -9,6 +9,7 @@
 #include "streaming/input/gamepadstickmerge.h"
 #include "streaming/input/rumbleroute.h"
 #include "streaming/input/steamcontroller/steamcontrollerhost.h"
+#include "streaming/input/steamcontroller/steamclientprocess.h"
 
 #include <vector>
 
@@ -679,8 +680,8 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             return;
         }
 
-        SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(controller)),
-                                  guidStr, sizeof(guidStr));
+        const SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(controller));
+        SDL_JoystickGetGUIDString(guid, guidStr, sizeof(guidStr));
         if (m_IgnoreDeviceGuids.contains(guidStr, Qt::CaseInsensitive))
         {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -689,6 +690,18 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
             SDL_GameControllerClose(controller);
             return;
         }
+
+#if HAVE_STEAM_CONTROLLER_DRIVER
+        // While the direct driver holds a Steam Controller (2026), Steam's virtual gamepad is the
+        // same physical controller a second time (Steam Input on this PC is driving it too).
+        if (m_SteamVirtualPads.shouldHide(guid.data, SteamController::buildPlatform())) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Ignoring Steam Virtual Gamepad (GUID %s) while the Steam Controller (2026) driver holds a controller",
+                        guidStr);
+            SDL_GameControllerClose(controller);
+            return;
+        }
+#endif
 
         state = &m_GamepadState[i];
         if (m_MultiController) {
@@ -1279,6 +1292,13 @@ void SdlInputHandler::steamControllerConnected(const std::shared_ptr<SteamContro
         }
     }
 
+    // Steam's virtual gamepads go first, so this controller takes the slot its duplicate had.
+    int held = 0;
+    for (int j = 0; j < MAX_GAMEPADS; j++) {
+        if (m_SteamLinks[j]) held++;
+    }
+    updateSteamVirtualGamepads(held + 1);
+
     int i = 0;
     for (; i < MAX_GAMEPADS; i++) {
         if (m_GamepadState[i].controller == NULL && !m_GamepadState[i].steamOwned) {
@@ -1287,6 +1307,7 @@ void SdlInputHandler::steamControllerConnected(const std::shared_ptr<SteamContro
     }
     if (i == MAX_GAMEPADS) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "No open gamepad slots found for Steam Controller %s!", link->name().c_str());
+        updateSteamVirtualGamepads(held);
         return;
     }
 
@@ -1312,6 +1333,18 @@ void SdlInputHandler::steamControllerConnected(const std::shared_ptr<SteamContro
 
     // Arrival with the mask including the new bit, then the cached attributes and battery.
     m_SteamHost->announce((uint8_t)state->index, link, generation);
+
+    // Once per stream: a Steam client running on this PC drives the controller as well (its
+    // desktop layout types and moves the mouse, and it may write its own settings and haptics).
+    if (!m_SteamClientChecked) {
+        m_SteamClientChecked = true;
+        if (SteamController::steamClientRunning()) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Steam is running on this PC while the Steam Controller (2026) driver holds the controller: "
+                        "both drive it, which can cause double input. Close Steam on this PC or turn off its "
+                        "Desktop Layout for this controller");
+        }
+    }
 }
 
 void SdlInputHandler::steamControllerDisconnected(int linkId, int generation)
@@ -1342,7 +1375,59 @@ void SdlInputHandler::steamControllerDisconnected(int linkId, int generation)
         m_SteamLinks[i].reset();
         m_SteamLinkGeneration[i] = 0;
         SDL_memset(state, 0, sizeof(*state));
+
+        int held = 0;
+        for (int j = 0; j < MAX_GAMEPADS; j++) {
+            if (m_SteamLinks[j]) held++;
+        }
+        updateSteamVirtualGamepads(held);
         return;
+    }
+}
+
+void SdlInputHandler::updateSteamVirtualGamepads(int directControllers)
+{
+    const SteamController::ClientPlatform platform = SteamController::buildPlatform();
+    switch (m_SteamVirtualPads.setDirectControllers(directControllers)) {
+    case SteamController::SteamVirtualGamepadFilter::HideVirtualPads:
+        // The pads that are already open leave the way an unplugged pad does.
+        for (int i = 0; i < MAX_GAMEPADS; i++) {
+            if (m_GamepadState[i].controller == NULL) {
+                continue;
+            }
+            const SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(m_GamepadState[i].controller));
+            if (!m_SteamVirtualPads.shouldHide(guid.data, platform)) {
+                continue;
+            }
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Gamepad %d is a Steam Virtual Gamepad: dropped while the Steam Controller (2026) driver holds a controller",
+                        i);
+            SDL_ControllerDeviceEvent event {};
+            event.type = SDL_CONTROLLERDEVICEREMOVED;
+            event.which = m_GamepadState[i].jsId;
+            handleControllerDeviceEvent(&event);
+        }
+        break;
+    case SteamController::SteamVirtualGamepadFilter::ReadmitVirtualPads: {
+        // The driver holds nothing any more: the virtual pads are ordinary gamepads again.
+        const int count = SDL_NumJoysticks();
+        for (int device = 0; device < count; ++device) {
+            if (!SDL_IsGameController(device)) {
+                continue;
+            }
+            const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(device);
+            if (!SteamController::isSteamVirtualGamepadGuid(guid.data, platform)) {
+                continue;
+            }
+            SDL_ControllerDeviceEvent event {};
+            event.type = SDL_CONTROLLERDEVICEADDED;
+            event.which = device;
+            handleControllerDeviceEvent(&event);
+        }
+        break;
+    }
+    default:
+        break;
     }
 }
 
