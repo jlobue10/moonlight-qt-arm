@@ -806,11 +806,13 @@ void SteamControllerManager::rescan(uint64_t nowMs)
             // one on usage page 0xFF00 (the real unit has three; the vendor one is the third). Where
             // the usage is missing or describes the interface's first collection (Linux hidraw), the
             // path that answers a feature report 1 read is the one. A Bluetooth LE controller
-            // (HID-over-GATT) enumerates the same way: per collection on Windows/macOS, one hidraw
-            // node (uhid) on Linux.
+            // (HID-over-GATT) enumerates per collection on Windows, as one hidraw node (uhid) on
+            // Linux, and on macOS as one HID device whose listed usage page is often 0x0001
+            // (Generic Desktop) rather than 0xFF00.
             std::unique_ptr<SteamHidDevice> device = m_Transport.open(info);
             if (!device) {
-                logf(LogWarn, "Steam Controller: cannot open %s (product 0x%04x, interface %d); check the hidraw permissions (udev rule) on Linux",
+                logf(LogWarn, "Steam Controller: cannot open %s (product 0x%04x, interface %d); check the hidraw permissions (udev rule) on Linux, "
+                              "or System Settings > Privacy & Security > Input Monitoring on macOS",
                      info.path.c_str(), info.productId, info.interfaceNumber);
                 // Open can fail temporarily while another application releases
                 // the device or permissions settle. Retry at the next bounded
@@ -823,11 +825,11 @@ void SteamControllerManager::rescan(uint64_t nowMs)
                 memset(probe, 0, sizeof(probe));
                 probe[0] = FEATURE_REPORT_ID;
                 if (device->getFeatureReport(probe, sizeof(probe)) < 1) {
-                    // Policy, not platform: one hidraw node per Bluetooth LE controller (Linux uhid)
-                    // with no vendor collection entry to go by and the probe unanswered (a GET_REPORT
-                    // the Bluetooth stack did not carry) is still the controller when the config says
-                    // so; the link's own settings write then says whether feature reports work on
-                    // this stack. Per-collection enumeration (Windows, macOS) leaves it off.
+                    // Policy, not platform: one HID node per Bluetooth LE controller (Linux uhid,
+                    // macOS) with no vendor collection entry to go by and the probe unanswered (a
+                    // GET_REPORT the Bluetooth stack did not carry) is still the controller when the
+                    // config says so; the link's own settings write then says whether feature reports
+                    // work on this stack. Per-collection enumeration (Windows) leaves it off.
                     const bool keep = m_Config.keepUnansweredBleNodes &&
                                       SteamControllerLink::transportOf(info.productId) == SteamControllerLink::TransportBle &&
                                       info.interfaceNumber <= 0;
@@ -837,7 +839,7 @@ void SteamControllerManager::rescan(uint64_t nowMs)
                         m_RejectedPaths.push_back(info.path);
                         continue;
                     }
-                    logf(LogWarn, "Steam Controller: %s (product 0x%04x, usage page 0x%04x) did not answer a feature report 1 read; kept as the Bluetooth LE controller's only hidraw node",
+                    logf(LogWarn, "Steam Controller: %s (product 0x%04x, usage page 0x%04x) did not answer a feature report 1 read; kept as the Bluetooth LE controller's only HID node",
                          info.path.c_str(), info.productId, info.usagePage);
                     how = "Bluetooth LE node, feature report 1 read unanswered";
                 }
