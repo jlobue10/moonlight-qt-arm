@@ -71,7 +71,7 @@ through SDL's hidapi, over USB and over Bluetooth LE alike.
 | Gyro and accelerometer | on | `steamcontrollermotion`, `--[no-]steam-controller-motion` |
 | Trackpads as DualShock touchpad halves | on | `steamcontrollersplitpads`, `--[no-]steam-controller-split-pads` |
 | Grip buttons: paddles / DualShock extras / off | paddles | `steamcontrollergrips` (0/1/2), `--steam-controller-grips paddles|ds4|off` |
-| Hold host rumble for 250 ms / 500 ms / 1 s / 2 s / unlimited | 500 ms | `steamcontrollerrumblehold` (ms, 0 = unlimited), `--steam-controller-rumble-hold <ms>` |
+| Hold Steam's rumble reports for 250 ms / 500 ms / 1 s / 2 s / unlimited | 500 ms | `steamcontrollerrumblehold` (ms, 0 = unlimited), `--steam-controller-rumble-hold <ms>` |
 | Stretch the sticks to the rim | off | `steamcontrollerstickstretch`, `--[no-]steam-controller-stick-stretch` |
 | Over Bluetooth LE: pad click boost (off / +6 / +12 / +20 dB) | off | `steamcontrollerhapticboost` (dB), `--steam-controller-haptic-boost <dB>` |
 | Over Bluetooth LE: pad slide pulse length (100 / 150 / 200 / 300 %) | 100 % | `steamcontrollerhapticpulsescale` (percent), `--steam-controller-haptic-pulse-scale <percent>` |
@@ -85,8 +85,13 @@ through SDL's hidapi, over USB and over Bluetooth LE alike.
   Share, R4 to touchpad click, L5 to L3 and R5 to R3. Off drops the four grips.
 - Motion is advertised and the firmware's raw IMU enabled only with the motion preference on; the
   host still decides when it wants reports (`ConnListenerSetMotionEventState`).
-- Rumble hold: a host rumble is refreshed on the controller every 40 ms until the hold expires,
-  then the motors are stopped. Choose unlimited only when the host reliably sends a stop.
+- Rumble: a running rumble is written to the controller again every 40 ms. An ordinary host
+  rumble (what a host that emulates an Xbox or DualShock pad sends) comes when its value
+  changes, with a zero to stop it: it is refreshed until that zero, and for 30 s at most when
+  the host falls silent, as for an SDL gamepad. The rumble hold applies only to the 0x80 rumble
+  reports Steam itself writes to a host's emulated Steam Controller, which the host relays:
+  each is refreshed until the hold expires, then the motors are stopped. Choose unlimited only
+  when the host reliably sends a stop.
 - Stick stretch divides each axis by the largest deflection seen this session (floor 0.75) and
   clamps to the unit circle. It is off because Steam's own calibration expects the native range.
 - The three Bluetooth LE knobs apply only to Bluetooth LE links and are off by default, so the
