@@ -2492,7 +2492,7 @@ FocusScope {
                     width: parent.width
                     labelItem: ConsoleText {
                     width: parent.width
-                    text: qsTr("Steam Controller: hold host rumble for")
+                    text: qsTr("Steam Controller: hold Steam's rumble reports for")
                     wrapMode: Text.Wrap
                     enabled: steamControllerCheck.checked
                 }
@@ -2544,7 +2544,7 @@ FocusScope {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: !settingsShell.desktopPreferences && hovered
-                    ToolTip.text: qsTr("A rumble from the host is refreshed on the controller every 40 ms until this time passes, then the motors stop; choose Unlimited only when the host reliably sends a stop.")
+                    ToolTip.text: qsTr("A rumble report Steam sends through a host that emulates a Steam Controller is refreshed on the controller every 40 ms until this time passes, then the motors stop; choose Unlimited only when the host reliably sends a stop. An ordinary host rumble is not affected: it lasts until the host stops it, 30 seconds at most.")
                 }
                 }
 
