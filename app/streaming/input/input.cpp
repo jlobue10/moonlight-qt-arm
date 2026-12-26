@@ -163,15 +163,33 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     // SDL_HINT_JOYSTICK_HIDAPI_STEAM covers SDL 3.4's hidapi Triton driver, which claims all
     // three PIDs and would race us for the same reports and settings. (That hint also governs
     // the 2015 Steam Controller dongle's hidapi driver.)
+    //
+    // Under Gamescope, or when Moonlight was launched from Steam, Steam Input owns the controller
+    // and the driver stays off (steamcontrollercoexist.h; MOONLIGHT_SC26_HID=1 forces it). The
+    // controller then arrives as Steam's virtual gamepad, so SDL's own view of the physical
+    // device is left alone, but its hidapi Steam driver is still switched off: it would open the
+    // controller as a second pad next to the virtual one.
     m_SteamHintChanged = false;
+    m_SteamClientChecked = false;
     m_OldHidapiSteamHint = SDL_GetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM);
-    if (prefs.steamControllerDriver) {
+    const SteamController::DirectDriverPlan steamPlan =
+            SteamController::planDirectDriver(prefs.steamControllerDriver, SteamController::buildPlatform(),
+                                              SteamController::readSteamClientEnvironment());
+    if (steamPlan.start) {
         if (!streamIgnoreDevices.isEmpty() && !streamIgnoreDevices.endsWith(',')) {
             streamIgnoreDevices += ',';
         }
         streamIgnoreDevices += SteamController::SDL_IGNORE_DEVICES;
+    }
+    if (steamPlan.disableSdlSteamHidapi) {
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "0");
         m_SteamHintChanged = true;
+    }
+    const std::string steamPlanNote = SteamController::describeDirectDriverPlan(steamPlan);
+    if (!steamPlanNote.empty()) {
+        // Staying off is the expected state under Steam Input; a forced start next to it is not.
+        SDL_LogMessage(SDL_LOG_CATEGORY_APPLICATION, steamPlan.start ? SDL_LOG_PRIORITY_WARN : SDL_LOG_PRIORITY_INFO,
+                       "%s", steamPlanNote.c_str());
     }
 #endif
 
@@ -248,7 +266,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SteamHost = nullptr;
     m_SteamController = nullptr;
     SDL_zero(m_SteamLinkGeneration);
-    if (prefs.steamControllerDriver) {
+    if (steamPlan.start) {
         SteamControllerConfig config;
         config.motion = prefs.steamControllerMotion;
         config.splitPads = prefs.steamControllerSplitPads;

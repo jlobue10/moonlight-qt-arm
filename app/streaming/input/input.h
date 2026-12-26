@@ -6,6 +6,9 @@
 #include "SDL_compat.h"
 #include "dualsensetriggers.h"
 #include "steamcontroller/steamcontrollersdl.h"
+#if HAVE_STEAM_CONTROLLER_DRIVER
+#include "steamcontroller/steamcontrollercoexist.h"
+#endif
 
 #include <memory>
 
@@ -181,6 +184,10 @@ private:
     void steamControllerConnected(const std::shared_ptr<SteamControllerLink>& link, int generation);
 
     void steamControllerDisconnected(int linkId, int generation);
+
+    // The driver now holds this many controllers: Steam's virtual gamepads are dropped while it
+    // holds one and come back when it holds none (steamcontrollercoexist.h).
+    void updateSteamVirtualGamepads(int directControllers);
 #endif
 
     void handleAbsoluteFingerEvent(SDL_TouchFingerEvent* event);
@@ -234,6 +241,8 @@ private:
     SteamControllerRunner* m_SteamController;
     std::shared_ptr<SteamControllerLink> m_SteamLinks[MAX_GAMEPADS];
     int m_SteamLinkGeneration[MAX_GAMEPADS];
+    SteamController::SteamVirtualGamepadFilter m_SteamVirtualPads;
+    bool m_SteamClientChecked;
 #endif
     QStringList m_IgnoreDeviceGuids;
     StreamingPreferences::CaptureSysKeysMode m_CaptureSystemKeysMode;
